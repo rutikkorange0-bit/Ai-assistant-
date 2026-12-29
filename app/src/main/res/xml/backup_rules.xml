@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <include domain="database" path="." />
+    <include domain="file" path="aanya_history_backup.json" />
+    <include domain="file" path="aanya_history_backup.bak.json" />
+    <include domain="file" path="shared_photos/" />
+    <include domain="file" path="user_voices/" />
+    <include domain="file" path="history_archives/" />
+    <include domain="sharedpref" path="." />
+</full-backup-content>

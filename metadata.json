@@ -1,0 +1,6 @@
+{
+  "name": "Aanya",
+  "description": "Instagram-style Hinglish AI companion with mood detection, natural voice notes, stickers, selfies, and long-term memory.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
