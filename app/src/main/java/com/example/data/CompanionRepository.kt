@@ -18,6 +18,7 @@ import com.example.model.CompanionVibe
 import com.example.model.MemoryCategory
 import com.example.model.MoodType
 import com.example.model.VoicePersona
+import com.example.util.safeTake
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.io.File
@@ -66,7 +67,6 @@ class CompanionRepository(
     }
 
     suspend fun persistDurably(): Boolean = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
-        onCheckpoint?.invoke()
         val ok = backup?.saveSnapshot(dao) ?: false
         onCheckpoint?.invoke()
         ok
@@ -343,7 +343,7 @@ class CompanionRepository(
         dao.insertMoodLog(
             MoodLogEntity(
                 mood = reply.detectedUserMood.name,
-                note = userMessage.take(48),
+                note = userMessage.safeTake(48),
                 timestamp = baseTime
             )
         )

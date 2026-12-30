@@ -32,6 +32,7 @@ import com.example.model.MemoryCategory
 import com.example.model.MoodType
 import com.example.model.StickerCatalog
 import com.example.model.VoicePersona
+import com.example.util.safeTake
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -191,6 +192,30 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Gemini reply failed", e)
+                _uiState.update { it.copy(errorMessage = formatFriendlyAiError(e)) }
+            } finally {
+                _uiState.update { it.copy(isTyping = false) }
+            }
+        }
+    }
+
+    fun retryLastUserMessage() {
+        val lastMsg = messages.value.lastOrNull() ?: return
+        if (!lastMsg.isFromUser || _uiState.value.isTyping) return
+        _uiState.update { it.copy(isTyping = true, errorMessage = null) }
+        viewModelScope.launch {
+            try {
+                val vibe = CompanionVibe.safeValueOf(settings.value.vibe)
+                val prompt = lastMsg.text.ifBlank { "Hey!" }
+                val result = repository.requestCompanionReply(
+                    userMessage = prompt,
+                    vibe = vibe
+                )
+                handleReplyResult(result.pendingVoiceSynth)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Retry reply failed", e)
                 _uiState.update { it.copy(errorMessage = formatFriendlyAiError(e)) }
             } finally {
                 _uiState.update { it.copy(isTyping = false) }
@@ -479,7 +504,7 @@ class CompanionViewModel(application: Application) : AndroidViewModel(applicatio
             openReelSheet(initialUrl = url)
         } else if (rawText.isNotBlank()) {
             _uiState.update {
-                it.copy(activeTab = AppTab.CHAT, draftMessage = rawText.trim().take(500))
+                it.copy(activeTab = AppTab.CHAT, draftMessage = rawText.trim().safeTake(500))
             }
         }
     }

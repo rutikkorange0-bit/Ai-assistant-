@@ -258,7 +258,8 @@ private fun AanyaAppRoot(
         viewModel.clearSnackbar()
     }
 
-    LaunchedEffect(uiState.errorMessage) {
+    LaunchedEffect(uiState.errorMessage, uiState.activeTab) {
+        if (uiState.activeTab == AppTab.CHAT) return@LaunchedEffect
         val err = uiState.errorMessage ?: return@LaunchedEffect
         snackbarHostState.showSnackbar(err)
         viewModel.clearError()
@@ -372,6 +373,9 @@ private fun AanyaAppRoot(
                         onLongPressMessage = viewModel::openReactionPicker,
                         onSelectReaction = viewModel::toggleReaction,
                         onDismissReaction = viewModel::dismissReactionPicker,
+                        errorMessage = uiState.errorMessage,
+                        onDismissError = viewModel::clearError,
+                        onRetryLastMessage = viewModel::retryLastUserMessage,
                         onMoodPillClick = { viewModel.setAanyaMindDialogOpen(true) },
                         onResetClick = { viewModel.setResetDialogOpen(true) }
                     )

@@ -72,6 +72,7 @@ class MusicPreviewPlayer {
                         progress = 0f,
                         durationSec = (durMs / 1000).coerceAtLeast(1)
                     )
+                    player.setVolume(1.0f, 1.0f)
                     player.start()
                     startPolling(key, player)
                 }
@@ -81,7 +82,7 @@ class MusicPreviewPlayer {
                 setOnErrorListener { _, what, extra ->
                     Log.e(TAG, "Music preview error what=$what extra=$extra")
                     stop()
-                    onError("Song preview play nahi ho paaya.")
+                    onError("Song preview play nahi ho paaya (code $what/$extra).")
                     true
                 }
                 prepareAsync()

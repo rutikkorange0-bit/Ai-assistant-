@@ -4,6 +4,7 @@ import android.net.Uri
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.example.util.safeTake
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -148,7 +149,7 @@ object ReelLinkHelper {
             ReelPreviewMetadata(
                 url = safeUrl,
                 creator = extractedCreator,
-                title = finalTitle.take(120),
+                title = finalTitle.safeTake(120),
                 thumbnailUrl = ogImage
             )
         } catch (e: Exception) {

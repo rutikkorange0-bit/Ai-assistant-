@@ -88,6 +88,7 @@ class VoiceNotePlayer(@Suppress("UNUSED_PARAMETER") context: Context) {
                         progress = 0f,
                         durationSec = (totalMs / 1000).coerceAtLeast(1)
                     )
+                    player.setVolume(1.0f, 1.0f)
                     player.start()
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
                         (kotlin.math.abs(speed - 1.0f) > 0.02f || kotlin.math.abs(pitch - 1.0f) > 0.02f)
@@ -108,7 +109,7 @@ class VoiceNotePlayer(@Suppress("UNUSED_PARAMETER") context: Context) {
                 setOnErrorListener { _, what, extra ->
                     Log.e(TAG, "MediaPlayer error what=$what extra=$extra")
                     stop()
-                    onError("Voice note play nahi ho paayi.")
+                    onError("Voice note play nahi ho paayi (code $what/$extra).")
                     true
                 }
                 prepareAsync()

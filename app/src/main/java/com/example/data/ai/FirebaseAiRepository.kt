@@ -33,19 +33,24 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import com.example.util.IndiaTime
+import com.example.util.safeTake
+import com.example.util.stripInvalidSurrogates
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 private const val TAG = "FirebaseAiRepository"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private class EmptyAiResponseException(message: String) : Exception(message)
+private const val PRIMARY_TIMEOUT_MS = 20_000L
+private const val FALLBACK_TIMEOUT_MS = 20_000L
+private const val PLAIN_FALLBACK_TIMEOUT_MS = 18_000L
 private const val TTS_TIMEOUT_MS = 35_000L
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
@@ -121,25 +126,57 @@ interface AiRepository {
 }
 
 /**
+ * Flattens an exception and its nested cause chain so wrapper exceptions like
+ * [UnknownException] never hide the real root cause (App Check 403, EOF, DNS, SSL, etc.).
+ */
+internal fun fullErrorChainMessage(error: Throwable): String {
+    val parts = mutableListOf<String>()
+    var cur: Throwable? = error
+    var depth = 0
+    while (cur != null && depth < 5) {
+        val msg = cur.message?.trim().orEmpty()
+        parts.add(if (msg.isNotEmpty()) "${cur.javaClass.simpleName}: $msg" else cur.javaClass.simpleName)
+        cur = cur.cause
+        depth++
+    }
+    return parts.joinToString(" | ")
+}
+
+/**
  * Turns cryptic Firebase/network errors into clear Hinglish feedback while
  * keeping real failure visibility (never substituting mock AI responses).
  */
 fun formatFriendlyAiError(error: Throwable): String {
-    val raw = error.message.orEmpty()
-    val lower = raw.lowercase()
+    val chain = fullErrorChainMessage(error)
+    val lower = chain.lowercase()
     return when {
-        error is TimeoutCancellationException || error is RequestTimeoutException ->
-            "Network slow lag raha hai — reply timeout ho gaya. Phir se try karo."
-        "app check" in lower || Regex("\\b403\\b").containsMatchIn(lower) ->
-            "Firebase App Check verify nahi ho paaya (HTTP 403). App reopen karke try karo."
-        error is QuotaExceededException || Regex("\\b429\\b").containsMatchIn(lower) || "quota" in lower ->
+        error is TimeoutCancellationException || error is RequestTimeoutException ||
+            "timeout" in lower || "deadline exceeded" in lower ->
+            "Network slow lag raha hai — reply timeout ho gaya. Retry dabao."
+        "app check" in lower || "unauthenticated" in lower || "permission_denied" in lower ||
+            Regex("\\b403\\b").containsMatchIn(lower) ->
+            "Firebase App Check verify nahi ho paaya (403). App reopen karke try karo."
+        error is QuotaExceededException || Regex("\\b429\\b").containsMatchIn(lower) ||
+            "quota" in lower || "resource_exhausted" in lower ->
             "Abhi AI limit busy hai, 1 minute baad phir try karo."
-        "unable to resolve host" in lower || "network" in lower || "failed to connect" in lower || "unknownhost" in lower ->
+        "unable to resolve host" in lower || "unknownhost" in lower ||
+            "failed to connect" in lower || "network" in lower || "ssl" in lower ->
             "Internet connection check karo — Aanya connect nahi ho paayi."
-        "something went wrong" in lower || error is UnknownException ->
-            "Server se temporary issue aaya — ek baar phir message bhejo."
-        raw.isNotBlank() -> raw.take(140)
-        else -> "Live AI reply nahi aa paayi — ek baar phir try karo."
+        "eofexception" in lower || "connection reset" in lower || "broken pipe" in lower ->
+            "Connection beech mein drop ho gaya — Retry dabao."
+        "something unexpected happened" in lower || "something went wrong" in lower || error is UnknownException -> {
+            val inner = generateSequence(error.cause) { it.cause }
+                .firstOrNull { !it.message.isNullOrBlank() || it !is UnknownException }
+            if (inner != null) {
+                val detail = inner.message?.safeTake(90).orEmpty()
+                if (detail.isNotBlank()) "AI issue (${inner.javaClass.simpleName}): $detail"
+                else "AI issue (${inner.javaClass.simpleName}) — Retry dabao."
+            } else {
+                "Server se temporary issue aaya — Retry dabao."
+            }
+        }
+        error.message?.isNotBlank() == true -> error.message!!.safeTake(140)
+        else -> "Live AI reply nahi aa paayi — Retry dabao."
     }
 }
 
@@ -294,6 +331,22 @@ class FirebaseAiRepository(private val context: Context) : AiRepository {
         )
     }
 
+    // Schema-free JSON fallback used only if structured responseSchema fails on both models.
+    private val plainJsonFallbackModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = "gemini-3.5-flash-lite",
+            generationConfig = generationConfig {
+                responseMimeType = "application/json"
+                maxOutputTokens = 4096
+                temperature = 1.0f
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.MINIMAL
+                }
+            },
+            systemInstruction = systemPrompt
+        )
+    }
+
     @OptIn(PublicPreviewAPI::class)
     private fun ttsModelFor(voiceName: String, includeLanguageCode: Boolean): GenerativeModel =
         Firebase.ai.generativeModel(
@@ -309,23 +362,29 @@ class FirebaseAiRepository(private val context: Context) : AiRepository {
         )
 
     private fun isNonRetryableAuthOrClientError(e: Exception): Boolean {
-        val message = e.message.orEmpty().lowercase()
+        val message = fullErrorChainMessage(e).lowercase()
         return "app check" in message ||
             "api key" in message ||
+            "unauthenticated" in message ||
+            "permission_denied" in message ||
             NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
         if (isNonRetryableAuthOrClientError(e)) return false
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
+        if (e is EmptyAiResponseException || e is RequestTimeoutException || e is QuotaExceededException) return true
         if (e is ResponseStoppedException || e is SerializationException || e is UnknownException) return true
+        val message = fullErrorChainMessage(e).lowercase()
         if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
             return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
                 TRANSIENT_SERVER_ERROR_PHRASES.any { it in message }
         }
-        val msg = e.message.orEmpty().lowercase()
-        return "something went wrong" in msg || "internal" in msg || "unavailable" in msg
+        return "something went wrong" in message ||
+            "something unexpected happened" in message ||
+            "eofexception" in message ||
+            "connection reset" in message ||
+            "internal" in message ||
+            "unavailable" in message
     }
 
     private suspend fun <T> runWithFallback(
@@ -342,8 +401,10 @@ class FirebaseAiRepository(private val context: Context) : AiRepository {
             throw e
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) throw e
-            Log.w(TAG, "Primary model transient failure (${e.javaClass.simpleName}: ${e.message}); failing over to gemini-3.5-flash-lite", e)
+            Log.w(TAG, "Primary model transient failure (${fullErrorChainMessage(e)}); failing over to gemini-3.5-flash-lite", e)
         }
+        delay(600L)
+        currentCoroutineContext().ensureActive()
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
 
@@ -372,7 +433,7 @@ class FirebaseAiRepository(private val context: Context) : AiRepository {
         val lastAanyaTexts = recentHistory
             .filter { !it.isFromUser && it.text.isNotBlank() }
             .takeLast(5)
-            .joinToString(" | ") { "\"${it.text.take(80)}\"" }
+            .joinToString(" | ") { "\"${it.text.safeTake(80)}\"" }
 
         val recentSongs = recentHistory
             .filter { !it.musicTitle.isNullOrBlank() }
@@ -435,26 +496,82 @@ class FirebaseAiRepository(private val context: Context) : AiRepository {
             if (attachedAudioBytes != null && attachedAudioBytes.isNotEmpty()) {
                 inlineData(attachedAudioBytes, attachedAudioMime)
             }
-            text(promptText)
+            text(promptText.stripInvalidSurrogates())
         }
 
-        val rawResponse = runWithFallback(primaryChatModel, fallbackChatModel) { model ->
-            try {
-                val buffer = StringBuilder()
-                model.generateContentStream(requestContent).collect { chunk ->
-                    val delta = chunk.text
-                    if (!delta.isNullOrEmpty()) {
-                        buffer.append(delta)
+        val rawResponse = try {
+            runWithFallback(primaryChatModel, fallbackChatModel) { model ->
+                val streamed = try {
+                    val buffer = StringBuilder()
+                    model.generateContentStream(requestContent).collect { chunk ->
+                        val delta = chunk.text
+                        if (!delta.isNullOrEmpty()) {
+                            buffer.append(delta)
+                        }
                     }
+                    buffer.toString()
+                } catch (streamErr: Exception) {
+                    if (streamErr is CancellationException || isNonRetryableAuthOrClientError(streamErr)) {
+                        throw streamErr
+                    }
+                    Log.e(TAG, "Streaming failed (${fullErrorChainMessage(streamErr)}); retrying unary generateContent", streamErr)
+                    delay(350L)
+                    currentCoroutineContext().ensureActive()
+                    ""
                 }
-                buffer.toString()
-            } catch (streamErr: Exception) {
-                if (streamErr is CancellationException || isNonRetryableAuthOrClientError(streamErr)) {
-                    throw streamErr
+                val result = if (streamed.isNotBlank()) {
+                    streamed
+                } else {
+                    Log.w(TAG, "Stream returned empty text; retrying unary generateContent")
+                    model.generateContent(requestContent).text.orEmpty()
                 }
-                Log.w(TAG, "Streaming failed on model; retrying unary generateContent", streamErr)
-                model.generateContent(requestContent).text.orEmpty()
+                if (result.isBlank()) {
+                    throw EmptyAiResponseException("Empty response from model — retrying fallback")
+                }
+                result
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (schemaAttemptErr: Exception) {
+            if (!isTransientAiFailure(schemaAttemptErr)) throw schemaAttemptErr
+            Log.e(
+                TAG,
+                "Schema models failed (${fullErrorChainMessage(schemaAttemptErr)}); trying plain JSON fallback",
+                schemaAttemptErr
+            )
+            delay(400L)
+            currentCoroutineContext().ensureActive()
+            val plainPrompt = """
+                $promptText
+
+                Return ONLY a valid JSON object with keys:
+                userDetectedMood (${MoodType.entries.joinToString("|") { it.name }}),
+                aanyaOwnMood (${AanyaOwnMood.entries.joinToString("|") { it.name }}),
+                aanyaInnerThought (string),
+                replyMessages (array of 1-2 short Hinglish strings),
+                energyDelta (int -8..8),
+                closenessDelta (int -4..5),
+                sendVoiceNote (boolean), voiceNoteScript (string), voiceStyle (string),
+                stickerId (none|hug|blush|miss_you|chai|nakhre|laugh|proud|goodnight),
+                selfieResName (none|img_aanya_chai|img_aanya_evening|img_aanya_avatar), selfieCaption (string),
+                sendMusic (boolean), musicTitle (string), musicArtist (string), musicLanguage (string), musicNote (string),
+                sendReel (boolean), reelHashtag (string), reelTitle (string), reelNote (string),
+                newMemoryTitle (string), newMemoryDetail (string).
+            """.trimIndent()
+            val plainContent = content {
+                if (attachedImage != null) image(attachedImage)
+                if (attachedAudioBytes != null && attachedAudioBytes.isNotEmpty()) {
+                    inlineData(attachedAudioBytes, attachedAudioMime)
+                }
+                text(plainPrompt.stripInvalidSurrogates())
+            }
+            val plainText = withTimeout(PLAIN_FALLBACK_TIMEOUT_MS) {
+                plainJsonFallbackModel.generateContent(plainContent).text.orEmpty()
+            }
+            if (plainText.isBlank()) {
+                throw schemaAttemptErr
+            }
+            plainText
         }
 
         val cleanedJson = extractJsonObject(rawResponse)
@@ -463,7 +580,7 @@ class FirebaseAiRepository(private val context: Context) : AiRepository {
         }
 
         val json = runCatching { JSONObject(cleanedJson) }.getOrElse { parseErr ->
-            Log.e(TAG, "JSON parse error on reply: ${cleanedJson.take(300)}", parseErr)
+            Log.e(TAG, "JSON parse error on reply: ${cleanedJson.safeTake(300)}", parseErr)
             throw IllegalStateException("Server response samajh nahi aayi — ek baar phir send karo.")
         }
 
@@ -545,10 +662,10 @@ class FirebaseAiRepository(private val context: Context) : AiRepository {
             ?: "Speak like a natural, sweet, expressive 19-year-old Indian girl talking casually in Hinglish to someone she cares about. Warm smiling tone, natural conversational rhythm and short pauses, NOT robotic, NOT like a newsreader."
 
         val ttsPrompt = """
-            Voice acting direction: $direction
+            Voice acting direction: ${direction.stripInvalidSurrogates()}
             Read ONLY the exact Hinglish line below naturally in an Indian young female voice:
-            $script
-        """.trimIndent()
+            ${script.stripInvalidSurrogates()}
+        """.trimIndent().stripInvalidSurrogates()
 
         val audioPart = try {
             val model = ttsModelFor(voicePersona.voiceName, includeLanguageCode = true)
